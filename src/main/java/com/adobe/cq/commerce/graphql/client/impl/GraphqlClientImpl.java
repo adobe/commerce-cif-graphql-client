@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Hashtable;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -170,13 +171,13 @@ public class GraphqlClientImpl implements GraphqlClient {
 
         this.passthroughHeaderNames = Arrays.stream(this.configuration.passthroughHeaders())
             .map(StringUtils::trim)
-            .map(StringUtils::lowerCase)
+            .map(header -> StringUtils.lowerCase(header, Locale.ROOT))
             .collect(Collectors.toCollection(HashSet::new));
 
         // The Store header identifies which store a cached entry belongs to (see CacheInvalidator#checkIfStorePresent).
         // Excluding it from the cache key would let different stores collide on one cache entry, and would make
         // store-scoped cache invalidation silently stop finding those entries. Never let it be configured away.
-        String storeHeaderName = StringUtils.lowerCase(CacheInvalidator.STORE_HEADER_NAME);
+        String storeHeaderName = StringUtils.lowerCase(CacheInvalidator.STORE_HEADER_NAME, Locale.ROOT);
         if (this.passthroughHeaderNames.remove(storeHeaderName)) {
             LOGGER.warn(
                 "Configuration for '{}' lists the '{}' header in passthroughHeaders. Ignoring it: excluding it from the "
@@ -315,7 +316,7 @@ public class GraphqlClientImpl implements GraphqlClient {
         }
 
         List<Header> filteredHeaders = headers.stream()
-            .filter(header -> !passthroughHeaderNames.contains(StringUtils.lowerCase(header.getName())))
+            .filter(header -> !passthroughHeaderNames.contains(StringUtils.lowerCase(header.getName(), Locale.ROOT)))
             .collect(Collectors.toList());
 
         // Copy exactly the fields RequestOptions#equals/#hashCode consider (httpMethod and headers); the rest are
