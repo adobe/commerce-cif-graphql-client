@@ -17,6 +17,7 @@ package com.adobe.cq.commerce.graphql.client.impl;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Locale;
 
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.http.Header;
@@ -335,6 +336,40 @@ public class GraphqlClientImplCachingTest {
         // requestOptions1 and requestOptions2 share a cache entry (only the passthrough header differs), so the
         // backend is hit once for both, plus once more for requestOptions3 (different "Store"): two calls total.
         Mockito.verify(httpClient, Mockito.times(2)).execute(Mockito.any(), Mockito.any(ResponseHandler.class));
+    }
+
+    @Test
+    public void testPassthroughHeaderMatchedCaseInsensitivelyUnderTurkishLocale() throws Exception {
+        Locale originalLocale = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            MockGraphqlClientConfiguration config = new MockGraphqlClientConfiguration();
+            config.setCacheConfigurations(MY_CACHE + ":true:100:5");
+            config.setPassthroughHeaders("X-CLIENT-ID");
+            graphqlClient.activate(config, mock(BundleContext.class));
+
+            CachingStrategy cachingStrategy = new CachingStrategy()
+                .withCacheName(MY_CACHE)
+                .withDataFetchingPolicy(DataFetchingPolicy.CACHE_FIRST);
+            RequestOptions requestOptions1 = new RequestOptions()
+                .withCachingStrategy(cachingStrategy)
+                .withHeaders(Collections.singletonList(new BasicHeader("x-client-id", "client1")));
+            RequestOptions requestOptions2 = new RequestOptions()
+                .withCachingStrategy(cachingStrategy)
+                .withHeaders(Collections.singletonList(new BasicHeader("x-client-id", "client2")));
+
+            TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_OK);
+            GraphqlResponse<Data, Error> response1 = graphqlClient.execute(dummy, Data.class, Error.class, requestOptions1);
+            GraphqlResponse<Data, Error> response2 = graphqlClient.execute(dummy, Data.class, Error.class, requestOptions2);
+
+            assertEquals("Some text", response1.getData().text);
+            assertEquals("Some text", response2.getData().text);
+            // Under Turkish locale, 'I' lowercases to dotless 'ı' unless Locale.ROOT is used; with Locale.ROOT,
+            // "X-CLIENT-ID" and "x-client-id" match, so both calls share a cache entry and hit the backend once.
+            Mockito.verify(httpClient, Mockito.times(1)).execute(Mockito.any(), Mockito.any(ResponseHandler.class));
+        } finally {
+            Locale.setDefault(originalLocale);
+        }
     }
 
     @Test
