@@ -15,22 +15,38 @@
 package com.adobe.cq.commerce.graphql.client.impl;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketException;
+import java.net.UnknownHostException;
+
+import javax.net.ssl.SSLHandshakeException;
 
 import org.apache.http.HttpResponse;
 import org.apache.http.HttpStatus;
+import org.apache.http.NoHttpResponseException;
 import org.apache.http.StatusLine;
 import org.apache.http.client.ResponseHandler;
 import org.apache.http.client.methods.HttpUriRequest;
+import org.apache.http.conn.ConnectTimeoutException;
+import org.apache.http.conn.ConnectionPoolTimeoutException;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.http.osgi.services.HttpClientBuilderFactory;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import org.osgi.framework.BundleContext;
+import org.slf4j.LoggerFactory;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.adobe.cq.commerce.graphql.client.GraphqlRequest;
 import com.adobe.cq.commerce.graphql.client.GraphqlRequestException;
 import com.adobe.cq.commerce.graphql.client.GraphqlResponse;
@@ -64,6 +80,11 @@ public class FaultTolerantExecutorTest {
     private static final int SERVICE_UNAVAILABLE_THRESHOLD = 3;
     private static final int SERVICE_UNAVAILABLE_SUCCESS_THRESHOLD = 1;
 
+    private final Logger executorLogger = (Logger) LoggerFactory.getLogger(FaultTolerantExecutor.class);
+    private final ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    private Level previousLevel;
+    private boolean previousAdditive;
+
     @Before
     public void setUp() throws Exception {
         MockitoAnnotations.initMocks(this);
@@ -87,12 +108,46 @@ public class FaultTolerantExecutorTest {
         mockConfig = new MockGraphqlClientConfiguration();
         mockConfig.setIdentifier("mockIdentifier");
         mockConfig.setEnableFaultTolerantFallback(true);
-        // Small delays so that the tests can wait for the circuit breakers to become half-open
-        mockConfig.setCircuitBreakerServiceUnavailable("3:10:500:1.2:1");
-        mockConfig.setCircuitBreakerServerError("3:10:1");
-        mockConfig.setCircuitBreakerSocketTimeout("3:10:500:1.2:1");
+        // Recovery tests explicitly half-open breakers; long delays keep rejection assertions independent of machine load.
+        mockConfig.setCircuitBreakerServiceUnavailable("3:60000:60000:1.2:1");
+        mockConfig.setCircuitBreakerServerError("3:60000:1");
+        mockConfig.setCircuitBreakerSocketTimeout("3:60000:60000:1.2:1");
 
         graphqlClient.activate(mockConfig, mock(BundleContext.class));
+    }
+
+    @After
+    public void tearDown() {
+        if (logs.isStarted()) {
+            executorLogger.detachAppender(logs);
+            executorLogger.setLevel(previousLevel);
+            executorLogger.setAdditive(previousAdditive);
+        }
+    }
+
+    /**
+     * Collects all log messages of {@link FaultTolerantExecutor}, without printing them (the test log level is ERROR).
+     */
+    private void captureLogs() {
+        previousLevel = executorLogger.getLevel();
+        previousAdditive = executorLogger.isAdditive();
+        executorLogger.setLevel(Level.DEBUG);
+        executorLogger.setAdditive(false);
+        logs.start();
+        executorLogger.addAppender(logs);
+    }
+
+    private long logged(Level level, String text) {
+        return logs.list.stream().filter(event -> event.getLevel() == level && event.getFormattedMessage().contains(text)).count();
+    }
+
+    /**
+     * Failures that can happen on every request, before a breaker opens, must not add a WARN line per request.
+     */
+    private void assertLoggedAtDebugOnly() {
+        for (ILoggingEvent event : logs.list) {
+            assertEquals(event.getFormattedMessage(), Level.DEBUG, event.getLevel());
+        }
     }
 
     /**
@@ -205,7 +260,7 @@ public class FaultTolerantExecutorTest {
     @Test
     public void testCircuitBreakerClosedWithFaultTolerance() throws Exception {
         test503WithFaultTolerance();
-        Thread.sleep(10);
+        halfOpen("ServiceUnavailable");
         TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_OK);
         graphqlClient.execute(dummy, Data.class, Error.class);
         verify(httpClient, times(SERVICE_UNAVAILABLE_THRESHOLD + 1)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
@@ -216,8 +271,7 @@ public class FaultTolerantExecutorTest {
         // First, trigger circuit breaker to open state by exceeding threshold
         test503WithFaultTolerance();
 
-        // Wait for circuit breaker to transition to half-open state
-        Thread.sleep(10);
+        halfOpen("ServiceUnavailable");
 
         // Simulate another 503 response to test circuit breaker behavior in half-open state
         TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_SERVICE_UNAVAILABLE);
@@ -233,8 +287,7 @@ public class FaultTolerantExecutorTest {
         // Verify the HTTP client was called (circuit breaker was in half-open state)
         verify(httpClient, times(SERVICE_UNAVAILABLE_THRESHOLD + 1)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
 
-        // Wait for circuit breaker timeout to transition back to half-open state
-        Thread.sleep(12);
+        halfOpen("ServiceUnavailable");
 
         // Simulate successful response to test circuit breaker closing
         TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_OK);
@@ -249,7 +302,7 @@ public class FaultTolerantExecutorTest {
     @Test
     public void testSocketTimeoutCircuitBreakerClosedWithFaultTolerance() throws Exception {
         testSocketTimeoutWithFaultTolerance();
-        Thread.sleep(10);
+        halfOpen("SocketTimeout");
         TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_OK);
         graphqlClient.execute(dummy, Data.class, Error.class);
         verify(httpClient, times(SERVICE_UNAVAILABLE_THRESHOLD + 1)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
@@ -260,8 +313,7 @@ public class FaultTolerantExecutorTest {
         // First, trigger circuit breaker to open state by exceeding threshold
         testSocketTimeoutWithFaultTolerance();
 
-        // Wait for circuit breaker to transition to half-open state
-        Thread.sleep(10);
+        halfOpen("SocketTimeout");
 
         // Simulate another socket timeout to test circuit breaker behavior in half-open state
         // Reset the mock to set up new behavior (similar to how TestUtils.setupHttpResponse works)
@@ -282,8 +334,7 @@ public class FaultTolerantExecutorTest {
         // Verify the HTTP client was called (circuit breaker was in half-open state)
         verify(httpClient, times(1)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
 
-        // Wait for circuit breaker timeout to transition back to half-open state
-        Thread.sleep(12);
+        halfOpen("SocketTimeout");
 
         // Simulate successful response to test circuit breaker closing
         TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_OK);
@@ -331,6 +382,85 @@ public class FaultTolerantExecutorTest {
     }
 
     @Test
+    public void testConnectionFailuresOpenTimeoutBreaker() throws Exception {
+        IOException[] failures = { new ConnectException("refused"), new ConnectTimeoutException("connect timed out"),
+            new ConnectionPoolTimeoutException("pool exhausted"), new UnknownHostException("graphql.example.com"),
+            new NoRouteToHostException("No route to host") };
+        captureLogs();
+        for (IOException failure : failures) {
+            setUp();
+            mockConfig.setCircuitBreakerSocketTimeout("2:60000:60000:1:1");
+            graphqlClient.activate(mockConfig, mock(BundleContext.class));
+            when(httpClient.execute(any(HttpUriRequest.class), any(ResponseHandler.class))).thenThrow(failure);
+            assertRequestFailsWithCause(failure);
+            assertRequestFailsWithCause(failure);
+            assertCircuitOpen();
+            verify(httpClient, times(2)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
+        }
+        assertEquals(2 * failures.length, logged(Level.DEBUG, "counted by the socket timeout circuit breaker"));
+        assertLoggedAtDebugOnly();
+    }
+
+    @Test
+    public void testOtherIoFailuresDoNotAffectBreakers() throws Exception {
+        // With all failure thresholds at 1, any counted failure would open a breaker and reject the next request
+        mockConfig.setCircuitBreakerSocketTimeout("1:60000:60000:1:1");
+        mockConfig.setCircuitBreakerServiceUnavailable("1:60000:60000:1:1");
+        mockConfig.setCircuitBreakerServerError("1:60000:1");
+        graphqlClient.activate(mockConfig, mock(BundleContext.class));
+        IOException[] failures = { new SocketException("Connection reset"), new NoHttpResponseException("failed to respond"),
+            new SSLHandshakeException("PKIX path building failed"), new IOException("other") };
+        captureLogs();
+        for (IOException failure : failures) {
+            doThrow(failure).when(httpClient).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
+            assertRequestFailsWithCause(failure);
+            assertRequestFailsWithCause(failure);
+        }
+        verify(httpClient, times(2 * failures.length)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
+        for (String policy : new String[] { "SocketTimeout", "ServiceUnavailable", "ServerError" }) {
+            assertTrue(policy, ((FaultTolerantExecutor) graphqlClient.executor).getCircuitBreakerService().getCircuitBreaker(policy)
+                .isClosed());
+        }
+        assertEquals(2 * failures.length, logged(Level.DEBUG, "doesn't affect the circuit breakers"));
+        assertLoggedAtDebugOnly();
+    }
+
+    @Test
+    public void testHttp200BodyReadTimeoutOpensTimeoutBreaker() throws Exception {
+        mockConfig.setCircuitBreakerSocketTimeout("2:60000:60000:1:1");
+        graphqlClient.activate(mockConfig, mock(BundleContext.class));
+        java.net.SocketTimeoutException failure = new java.net.SocketTimeoutException("body read timed out");
+        InputStream body = mock(InputStream.class);
+        when(body.read(any(byte[].class), anyInt(), anyInt())).thenThrow(failure);
+        TestUtils.setupHttpResponse(body, httpClient, HttpStatus.SC_OK);
+        captureLogs();
+        assertRequestFailsWithCause(failure);
+        assertRequestFailsWithCause(failure);
+        assertCircuitOpen();
+        verify(httpClient, times(2)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
+        assertEquals(2, logged(Level.DEBUG, "while reading the response body"));
+        assertLoggedAtDebugOnly();
+    }
+
+    private void assertRequestFailsWithCause(IOException failure) {
+        try {
+            graphqlClient.execute(dummy, Data.class, Error.class);
+            fail("Expected request failure");
+        } catch (GraphqlRequestException e) {
+            assertSame(failure, e.getCause());
+        }
+    }
+
+    private void assertCircuitOpen() {
+        try {
+            graphqlClient.execute(dummy, Data.class, Error.class);
+            fail("Expected circuit breaker rejection");
+        } catch (GraphqlRequestException e) {
+            assertTrue(e.getCause() instanceof CircuitBreakerOpenException);
+        }
+    }
+
+    @Test
     public void testMultipleConsecutive5xxFailuresWithFaultTolerance() throws Exception {
         test5XXWithFaultTolerance();
     }
@@ -338,7 +468,7 @@ public class FaultTolerantExecutorTest {
     @Test
     public void test5xxFailureClosedWithFaultTolerance() throws Exception {
         test5XXWithFaultTolerance();
-        Thread.sleep(1000); // Sleep for 12 seconds to allow circuit breaker to close (with 10-second delay)
+        halfOpen("ServerError");
         TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_OK);
         graphqlClient.execute(dummy, Data.class, Error.class);
         verify(httpClient, times(SERVICE_UNAVAILABLE_THRESHOLD + 1)).execute(any(HttpUriRequest.class), any(ResponseHandler.class));
@@ -439,6 +569,10 @@ public class FaultTolerantExecutorTest {
     }
 
     // helpers
+    private void halfOpen(String policyName) {
+        ((FaultTolerantExecutor) graphqlClient.executor).getCircuitBreakerService().getCircuitBreaker(policyName).halfOpen();
+    }
+
     private void test503WithFaultTolerance() throws Exception {
         for (int i = 0; i <= SERVICE_UNAVAILABLE_THRESHOLD; i++) {
             TestUtils.setupHttpResponse("sample-graphql-response.json", httpClient, HttpStatus.SC_SERVICE_UNAVAILABLE);

@@ -43,7 +43,7 @@ public class ServiceUnavailablePolicy implements Policy {
     @Override
     public CircuitBreaker<Object> createCircuitBreaker() {
         return CircuitBreaker.builder()
-            .handleIf(ServiceUnavailableException.class::isInstance)
+            .handleIf(this::handles)
             .withFailureThreshold(config.getThreshold())
             .withDelayFn(context -> Duration.ofMillis(calculateDelayMs()))
             .onOpen(event -> LOGGER.warn("503 circuit breaker OPENED for {} (previous state: {}, failure threshold: {}). "
@@ -70,7 +70,7 @@ public class ServiceUnavailablePolicy implements Policy {
     }
 
     void onClose() {
-        LOGGER.info("503 circuit breaker CLOSED for {} - the probe request(s) did not get an HTTP 503", clientName);
+        LOGGER.info("503 circuit breaker CLOSED for {} - the probe request(s) succeeded", clientName);
         currentAttempt.set(1);
     }
 

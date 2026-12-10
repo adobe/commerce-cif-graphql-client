@@ -39,7 +39,7 @@ public class ServerErrorPolicy implements Policy {
     @Override
     public CircuitBreaker<Object> createCircuitBreaker() {
         return CircuitBreaker.builder()
-            .handleIf(ServerErrorException.class::isInstance)
+            .handleIf(this::handles)
             .withFailureThreshold(config.getThreshold())
             .withDelay(Duration.ofMillis(config.getDelayMs()))
             .onOpen(event -> LOGGER.warn("5xx circuit breaker OPENED for {} (previous state: {}, failure threshold: {}). "
@@ -47,7 +47,7 @@ public class ServerErrorPolicy implements Policy {
                 config.getDelayMs()))
             .onHalfOpen(event -> LOGGER.info("5xx circuit breaker HALF-OPEN for {} - allowing {} probe request(s)", clientName,
                 config.getSuccessThreshold()))
-            .onClose(event -> LOGGER.info("5xx circuit breaker CLOSED for {} - the probe request(s) did not get an HTTP 5xx other than 503",
+            .onClose(event -> LOGGER.info("5xx circuit breaker CLOSED for {} - the probe request(s) succeeded",
                 clientName))
             .withSuccessThreshold(config.getSuccessThreshold())
             .build();

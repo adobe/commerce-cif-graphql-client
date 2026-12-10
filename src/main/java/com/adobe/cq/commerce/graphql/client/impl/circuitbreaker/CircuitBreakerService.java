@@ -24,16 +24,17 @@ import org.slf4j.LoggerFactory;
 
 import com.adobe.cq.commerce.graphql.client.GraphqlClientConfiguration;
 import dev.failsafe.CircuitBreaker;
-import dev.failsafe.Failsafe;
+import dev.failsafe.CircuitBreakerOpenException;
+import dev.failsafe.Execution;
 
 /**
  * Orchestrates circuit breaker policies for fault-tolerant GraphQL request execution.
- * Uses composition to combine different circuit breaker policies for comprehensive fault tolerance.
+ * Combines policies with explicit accounting so unrelated failures are neither successes nor failures for a breaker.
  */
 public class CircuitBreakerService {
     private static final Logger LOGGER = LoggerFactory.getLogger(CircuitBreakerService.class);
 
-    private final List<CircuitBreaker<Object>> circuitBreakers;
+    private final List<PolicyState> circuitBreakers;
     private final Map<CircuitBreaker<?>, String> policyNames = new IdentityHashMap<>();
     private final String clientName;
     // Builds the breaker states only when a debug message is actually logged
@@ -41,7 +42,7 @@ public class CircuitBreakerService {
         @Override
         public String toString() {
             return circuitBreakers.stream()
-                .map(breaker -> policyNames.get(breaker) + "=" + breaker.getState())
+                .map(state -> policyNames.get(state.breaker) + "=" + state.breaker.getState())
                 .collect(Collectors.joining(", ", "[", "]"));
         }
     };
@@ -72,7 +73,7 @@ public class CircuitBreakerService {
                 CircuitBreaker<Object> breaker = policy.createCircuitBreaker();
                 policyNames.put(breaker, policy.getPolicyName());
                 LOGGER.debug("Created circuit breaker for policy: {}", policy.getPolicyName());
-                return breaker;
+                return new PolicyState(policy, breaker);
             })
             .collect(Collectors.toList());
 
@@ -90,7 +91,7 @@ public class CircuitBreakerService {
 
     /**
      * Executes a supplier with all configured circuit breaker policies.
-     * Policies are composed together to provide comprehensive fault tolerance.
+     * All policies must permit execution. Only matching failures and completed responses are recorded.
      * 
      * @param endpointUrl the endpoint URL for logging purposes
      * @param supplier the supplier to execute
@@ -99,8 +100,87 @@ public class CircuitBreakerService {
     public <T> T executeWithPolicies(String endpointUrl, java.util.function.Supplier<T> supplier) {
         LOGGER.debug("Executing request to {} with circuit breaker states {}", endpointUrl, states);
 
-        // Compose all circuit breakers together
-        return Failsafe.with(circuitBreakers).get(supplier::get);
+        long[] generations = acquirePermits();
+        Throwable failure = null;
+        try {
+            return supplier.get();
+        } catch (RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            recordOutcome(generations, failure);
+        }
+    }
+
+    /*
+     * Failsafe's composed execution records unhandled exceptions as successes and has no public neutral-outcome/permit-release
+     * API. Use its manual recording API and manage probe admission here. Never hold this lock during the HTTP request.
+     */
+    private synchronized long[] acquirePermits() {
+        long[] generations = new long[circuitBreakers.size()];
+        for (PolicyState state : circuitBreakers) {
+            state.refresh();
+            if (state.breaker.isOpen() && state.breaker.getRemainingDelay().isZero()) {
+                state.breaker.halfOpen();
+                state.refresh();
+            }
+            if (state.breaker.isOpen() || (state.breaker.isHalfOpen()
+                && state.activeProbes + state.breaker.getSuccessCount() >= state.breaker.getConfig().getSuccessThreshold())) {
+                throw new CircuitBreakerOpenException(state.breaker);
+            }
+        }
+        // Reserve only after every policy has admitted the request, avoiding leaked probes when another breaker rejects it.
+        for (int i = 0; i < circuitBreakers.size(); i++) {
+            PolicyState state = circuitBreakers.get(i);
+            generations[i] = state.generation;
+            if (state.breaker.isHalfOpen()) {
+                state.activeProbes++;
+            }
+        }
+        return generations;
+    }
+
+    private synchronized void recordOutcome(long[] generations, Throwable failure) {
+        for (int i = 0; i < circuitBreakers.size(); i++) {
+            PolicyState state = circuitBreakers.get(i);
+            state.refresh();
+            // A request admitted in an earlier state must not close or re-open a new recovery cycle.
+            if (generations[i] != state.generation) {
+                continue;
+            }
+            if (state.breaker.isHalfOpen()) {
+                state.activeProbes--;
+            }
+            if (failure == null) {
+                state.breaker.recordSuccess();
+            } else if (state.policy.handles(failure)) {
+                // Execution supplies the context required by Failsafe's progressive delay function.
+                Execution.of(state.breaker).recordException(failure);
+            }
+            state.refresh();
+        }
+    }
+
+    private static final class PolicyState {
+        private final Policy policy;
+        private final CircuitBreaker<Object> breaker;
+        private CircuitBreaker.State observedState;
+        private long generation;
+        private int activeProbes;
+
+        private PolicyState(Policy policy, CircuitBreaker<Object> breaker) {
+            this.policy = policy;
+            this.breaker = breaker;
+            observedState = breaker.getState();
+        }
+
+        private void refresh() {
+            if (observedState != breaker.getState()) {
+                observedState = breaker.getState();
+                generation++;
+                activeProbes = 0;
+            }
+        }
     }
 
     /**
@@ -121,7 +201,8 @@ public class CircuitBreakerService {
      */
     // Visible for testing
     public CircuitBreaker<?> getCircuitBreaker(String policyName) {
-        return circuitBreakers.stream().filter(breaker -> policyName.equals(policyNames.get(breaker))).findFirst().orElse(null);
+        return circuitBreakers.stream().map(state -> state.breaker)
+            .filter(breaker -> policyName.equals(policyNames.get(breaker))).findFirst().orElse(null);
     }
 
     /**

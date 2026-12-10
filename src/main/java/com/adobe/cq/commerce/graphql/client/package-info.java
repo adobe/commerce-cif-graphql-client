@@ -12,5 +12,5 @@
  *
  ******************************************************************************/
 
-@org.osgi.annotation.versioning.Version("1.15.0")
+@org.osgi.annotation.versioning.Version("1.15.1")
 package com.adobe.cq.commerce.graphql.client;
