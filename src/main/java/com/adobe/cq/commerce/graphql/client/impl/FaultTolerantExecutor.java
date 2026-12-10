@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 
+import org.apache.http.HttpResponse;
 import org.apache.http.HttpStatus;
 import org.apache.http.StatusLine;
 import org.apache.http.client.HttpClient;
@@ -29,6 +30,7 @@ import com.adobe.cq.commerce.graphql.client.impl.circuitbreaker.CircuitBreakerSe
 import com.adobe.cq.commerce.graphql.client.impl.circuitbreaker.ServerErrorException;
 import com.adobe.cq.commerce.graphql.client.impl.circuitbreaker.ServiceUnavailableException;
 import com.adobe.cq.commerce.graphql.client.impl.circuitbreaker.SocketTimeoutException;
+import com.adobe.cq.commerce.graphql.client.impl.circuitbreaker.SocketTimeoutPolicy;
 import dev.failsafe.CircuitBreakerOpenException;
 import dev.failsafe.FailsafeException;
 
@@ -64,7 +66,7 @@ public class FaultTolerantExecutor extends DefaultExecutor {
             throw new GraphqlRequestException("GraphQL service temporarily unavailable (circuit breaker open). Please try again later.",
                 timer.duration(), e);
         } catch (FailsafeException e) {
-            // Safety net only: Failsafe wraps only checked exceptions, which the supplier above cannot throw
+            // Safety net only: the circuit breakers don't wrap failures, so this is reached only if the HTTP call itself throws one
             metrics.incrementRequestErrors();
             LOGGER.warn("Unexpected failure while executing the GraphQL request to {}", configuration.url(), e);
             throw new GraphqlRequestException("Failed to execute GraphQL request: " + e.getMessage(), timer.duration(), e);
@@ -101,10 +103,28 @@ public class FaultTolerantExecutor extends DefaultExecutor {
                 "Timeout details: " + e.getMessage(), e, timer.duration());
         } catch (IOException e) {
             metrics.incrementRequestErrors();
-            // e.g. connection refused, connect timeout or connection pool timeout: no breaker handles it, so all record a success
-            LOGGER.debug("Request to {} failed; this failure does not open a circuit breaker and counts as a success for them: {}",
-                configuration.url(), e.toString());
+            if (SocketTimeoutPolicy.isConnectionFailure(e)) {
+                LOGGER.debug("Connection failure after {}ms to endpoint {}, counted by the socket timeout circuit breaker: {}",
+                    timer.duration(), configuration.url(), e.toString());
+            } else {
+                LOGGER.debug("Request to {} failed, this failure doesn't affect the circuit breakers: {}", configuration.url(),
+                    e.toString());
+            }
             throw new GraphqlRequestException("Failed to send GraphQL request", timer.duration(), e);
+        }
+    }
+
+    @Override
+    protected <T, U> GraphqlResponse<T, U> handleValidResponse(GraphqlRequest request, Type typeOfT, Type typeofU, RequestOptions options,
+        HttpResponse httpResponse, RequestTimer timer) {
+        try {
+            return super.handleValidResponse(request, typeOfT, typeofU, options, httpResponse, timer);
+        } catch (GraphqlRequestException e) {
+            if (e.getCause() instanceof java.net.SocketTimeoutException) {
+                LOGGER.debug("Read timeout after {}ms while reading the response body from endpoint {}, counted by the socket timeout "
+                    + "circuit breaker: {}", timer.duration(), configuration.url(), e.getCause().getMessage());
+            }
+            throw e;
         }
     }
 

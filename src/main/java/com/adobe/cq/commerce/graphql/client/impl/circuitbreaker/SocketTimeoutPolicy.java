@@ -13,16 +13,21 @@
  ******************************************************************************/
 package com.adobe.cq.commerce.graphql.client.impl.circuitbreaker;
 
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.apache.http.conn.ConnectTimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.adobe.cq.commerce.graphql.client.GraphqlRequestException;
 import dev.failsafe.CircuitBreaker;
 
 /**
- * Circuit breaker policy for Socket Timeout errors.
+ * Circuit breaker policy for read timeouts and connection failures, including connection-pool timeouts.
  * Uses progressive delay strategy where delays increase with each failure attempt.
  */
 public class SocketTimeoutPolicy implements Policy {
@@ -43,7 +48,7 @@ public class SocketTimeoutPolicy implements Policy {
     @Override
     public CircuitBreaker<Object> createCircuitBreaker() {
         return CircuitBreaker.builder()
-            .handleIf(SocketTimeoutException.class::isInstance)
+            .handleIf(this::handles)
             .withFailureThreshold(config.getThreshold())
             .withDelayFn(context -> Duration.ofMillis(calculateDelayMs()))
             .onOpen(event -> LOGGER.warn("Socket timeout circuit breaker OPENED for {} (previous state: {}, failure threshold: {}). "
@@ -70,7 +75,7 @@ public class SocketTimeoutPolicy implements Policy {
     }
 
     void onClose() {
-        LOGGER.info("Socket timeout circuit breaker CLOSED for {} - the probe request(s) did not time out", clientName);
+        LOGGER.info("Socket timeout circuit breaker CLOSED for {} - the probe request(s) succeeded", clientName);
         currentAttempt.set(1);
     }
 
@@ -86,5 +91,31 @@ public class SocketTimeoutPolicy implements Policy {
     @Override
     public Class<? extends Exception> getHandledException() {
         return SocketTimeoutException.class;
+    }
+
+    @Override
+    public boolean handles(Throwable failure) {
+        if (Policy.super.handles(failure)) {
+            return true;
+        }
+        if (!(failure instanceof GraphqlRequestException)) {
+            return false;
+        }
+        Throwable cause = failure.getCause();
+        // Read timeouts while reading an HTTP 200 response body are wrapped by DefaultExecutor
+        return cause instanceof java.net.SocketTimeoutException || isConnectionFailure(cause);
+    }
+
+    /**
+     * Returns whether no connection to the GraphQL server could be established: the host name could not be resolved, the host
+     * could not be reached, the connection was refused or timed out, or no pooled connection became available in time.
+     *
+     * @param exception an exception thrown by the HTTP client
+     * @return {@code true} if the exception counts toward the socket timeout circuit breaker
+     */
+    public static boolean isConnectionFailure(Throwable exception) {
+        // ConnectionPoolTimeoutException extends ConnectTimeoutException
+        return exception instanceof ConnectException || exception instanceof ConnectTimeoutException
+            || exception instanceof NoRouteToHostException || exception instanceof UnknownHostException;
     }
 }

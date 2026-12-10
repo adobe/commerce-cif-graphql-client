@@ -42,4 +42,15 @@ interface Policy {
      * @return exception class
      */
     Class<? extends Exception> getHandledException();
+
+    /**
+     * Returns whether the failure counts toward this policy's circuit breaker. The breaker must use this method as its Failsafe
+     * failure predicate: Failsafe records a failure that its predicate does not handle as a success.
+     *
+     * @param failure the failure of a request
+     * @return {@code true} if the failure counts toward this policy's circuit breaker
+     */
+    default boolean handles(Throwable failure) {
+        return getHandledException().isInstance(failure);
+    }
 }

@@ -397,29 +397,26 @@ public class CircuitBreakerIntegrationTest {
     }
 
     /**
-     * Connection failures never open a breaker. 5 requests to a port where nothing listens all fail with a connection error,
-     * but the breaker never opens. A DEBUG log says that the failure "does not open a circuit breaker and counts as a success".
-     * <p>
-     * Why: documents a known limitation. Only socket (read) timeouts, HTTP 503 and other HTTP 5xx responses are counted. If
-     * connection failures are counted in the future, change this test.
+     * Connection refused counts toward the timeout breaker and prevents further HTTP attempts after the threshold.
      */
     @Test
-    public void testConnectionRefusedDoesNotOpenABreaker() throws Exception {
+    public void testConnectionRefusedOpensTimeoutBreaker() throws Exception {
         int closedPort;
         try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             closedPort = socket.getLocalPort();
         }
         client = activate("http://127.0.0.1:" + closedPort + "/graphql", true);
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 2; i++) {
             try {
                 execute();
                 fail("Expected a connection failure");
             } catch (GraphqlRequestException e) {
                 assertNotNull(e.getCause());
-                assertFalse("Connection failures must not open the breaker", e.getCause() instanceof CircuitBreakerOpenException);
+                assertFalse(e.getCause() instanceof CircuitBreakerOpenException);
             }
         }
-        assertLogged(Level.DEBUG, "does not open a circuit breaker and counts as a success for them");
+        assertState(SOCKET_TIMEOUT, CircuitBreaker.State.OPEN);
+        expectOpen();
     }
 
     /**
@@ -447,23 +444,21 @@ public class CircuitBreakerIntegrationTest {
     }
 
     /**
-     * Each breaker only counts its own failure type, any other result counts as a success for it. The backend alternates
-     * between a socket timeout and 503 three times, so neither breaker sees 2 of its failures in a row. Neither breaker opens and
-     * all 6 requests reach the server.
-     * <p>
-     * Why: documents a known limitation, also described in the README. If the breakers start sharing a failure count, change
-     * this test and the README.
+     * Alternating failure types do not reset each other's counters. The second timeout opens its breaker.
      */
     @Test
-    public void testAlternatingFailureTypesDoNotOpenAnyBreaker() throws Exception {
+    public void testAlternatingFailureTypesOpenBreaker() throws Exception {
         client = activate(serverUrl(), true);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 2; i++) {
             mode = Mode.SLOW;
             try {
                 execute();
                 fail("Expected a socket timeout");
             } catch (SocketTimeoutException e) {
                 // expected
+            }
+            if (i == 1) {
+                break;
             }
             mode = Mode.UNAVAILABLE;
             try {
@@ -473,22 +468,16 @@ public class CircuitBreakerIntegrationTest {
                 // expected
             }
         }
-        assertEquals(6, hits.get());
+        assertState(SOCKET_TIMEOUT, CircuitBreaker.State.OPEN);
+        expectOpen();
+        assertEquals(3, hits.get());
     }
 
     /**
-     * A failure that a half-open breaker doesn't handle closes it.
-     * <ol>
-     * <li>2 HTTP 503 responses open the service unavailable breaker.</li>
-     * <li>After the open delay the backend is slow. The probe request reaches the server and fails with a socket timeout, which
-     * the 503 breaker counts as a success: it closes and logs "CLOSED".</li>
-     * <li>The next HTTP 503 reaches the server again instead of being rejected.</li>
-     * </ol>
-     * Why: documents a known limitation (Failsafe records every outcome a breaker doesn't handle as a success), also described in
-     * the README. If unrelated failures stop resetting a breaker, change this test and the README.
+     * A timeout is neutral for a half-open 503 breaker. Its probe permit is released so a genuine recovery can close it.
      */
     @Test
-    public void testUnhandledFailureClosesHalfOpenBreaker() throws Exception {
+    public void testUnhandledFailureDoesNotCloseHalfOpenBreaker() throws Exception {
         client = activate(serverUrl(), true);
         mode = Mode.UNAVAILABLE;
         for (int i = 0; i < 2; i++) {
@@ -509,16 +498,11 @@ public class CircuitBreakerIntegrationTest {
         } catch (SocketTimeoutException e) {
             // expected
         }
-        assertState(SERVICE_UNAVAILABLE, CircuitBreaker.State.CLOSED);
-        assertLogged(Level.INFO, "503 circuit breaker CLOSED for 'it'");
+        assertState(SERVICE_UNAVAILABLE, CircuitBreaker.State.HALF_OPEN);
 
-        mode = Mode.UNAVAILABLE;
-        try {
-            execute();
-            fail("Expected HTTP 503 from the closed breaker");
-        } catch (ServiceUnavailableException e) {
-            // expected
-        }
+        mode = Mode.OK;
+        assertEquals("ok", execute().getData().text);
+        assertState(SERVICE_UNAVAILABLE, CircuitBreaker.State.CLOSED);
         assertEquals(4, hits.get());
     }
 
@@ -659,6 +643,6 @@ public class CircuitBreakerIntegrationTest {
         assertEquals("ok", execute().getData().text);
         String clientName = "'it' (ranking 0, " + serverUrl() + ")";
         assertLogged(Level.INFO, "Socket timeout circuit breaker HALF-OPEN for " + clientName + " - allowing 1 probe request(s)");
-        assertLogged(Level.INFO, "Socket timeout circuit breaker CLOSED for " + clientName + " - the probe request(s) did not time out");
+        assertLogged(Level.INFO, "Socket timeout circuit breaker CLOSED for " + clientName + " - the probe request(s) succeeded");
     }
 }

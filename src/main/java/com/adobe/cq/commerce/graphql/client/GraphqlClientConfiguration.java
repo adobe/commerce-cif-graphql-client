@@ -151,12 +151,14 @@ public @interface GraphqlClientConfiguration {
 
     @AttributeDefinition(
         name = "Enable Fault Tolerant Fallback",
-        description = "Protects AEM when the GraphQL server is slow or failing. Three circuit breakers count consecutive failures of "
-            + "this client: socket (read) timeouts, HTTP 503 responses and other HTTP 5xx responses. When a breaker opens, requests "
-            + "fail immediately for a while instead of waiting for the server, so request threads are not blocked. Connection "
-            + "failures (connection refused, connection and request pool timeouts), HTTP 4xx responses and GraphQL errors in a "
-            + "successful response never open a breaker. Each breaker treats them, and the failures counted by the other breakers, "
-            + "as successes: they reset its consecutive-failure count and can close it when it is half-open. "
+        description = "Protects AEM when the GraphQL server is slow or failing. Three circuit breakers separately count failures of "
+            + "this client: read timeouts and connection failures, HTTP 503 responses and other HTTP 5xx responses. When a breaker "
+            + "opens, requests fail immediately for a while instead of waiting for the server, so request threads are not blocked. "
+            + "Read timeouts (also while reading an HTTP 200 response body) and connection failures (connection refused, connect and "
+            + "request pool timeouts, unknown host, no route to host) count toward the socket timeout breaker. Other failures, "
+            + "such as HTTP 4xx or connection resets, are ignored by all breakers: they neither reset a failure count nor close "
+            + "a half-open breaker. Successfully parsed HTTP 200 responses reset the counts and count toward closing a half-open "
+            + "breaker, also when they contain GraphQL errors. "
             + "The circuit breaker state is kept per GraphQL client and per AEM instance. "
             + "When disabled, the existing error handling is used and the circuit breaker settings below are ignored.",
         type = AttributeType.BOOLEAN)
@@ -166,7 +168,8 @@ public @interface GraphqlClientConfiguration {
         name = "Circuit breaker: socket timeout",
         description = "Only used when 'Enable Fault Tolerant Fallback' is enabled. Format "
             + "FAILURE_THRESHOLD:INITIAL_DELAY_MS:MAX_DELAY_MS:DELAY_MULTIPLIER:SUCCESS_THRESHOLD - "
-            + "FAILURE_THRESHOLD : consecutive socket (read) timeouts that open the breaker, at most 1000 - "
+            + "FAILURE_THRESHOLD : read timeouts and connection failures since the last successful response that open the breaker, "
+            + "at most 1000 - "
             + "INITIAL_DELAY_MS : time the breaker stays open the first time, at most 86400000 (1 day) - "
             + "MAX_DELAY_MS : maximum time the breaker stays open, at most 86400000 (1 day), raised to INITIAL_DELAY_MS if smaller - "
             + "DELAY_MULTIPLIER : factor applied to the open time each time the breaker re-opens without closing in between - "
@@ -181,7 +184,7 @@ public @interface GraphqlClientConfiguration {
         name = "Circuit breaker: HTTP 503",
         description = "Only used when 'Enable Fault Tolerant Fallback' is enabled. Format "
             + "FAILURE_THRESHOLD:INITIAL_DELAY_MS:MAX_DELAY_MS:DELAY_MULTIPLIER:SUCCESS_THRESHOLD - "
-            + "FAILURE_THRESHOLD : consecutive HTTP 503 (Service Unavailable) responses that open the breaker, at most 1000 - "
+            + "FAILURE_THRESHOLD : HTTP 503 responses since the last successful response that open the breaker, at most 1000 - "
             + "INITIAL_DELAY_MS : time the breaker stays open the first time, at most 86400000 (1 day) - "
             + "MAX_DELAY_MS : maximum time the breaker stays open, at most 86400000 (1 day), raised to INITIAL_DELAY_MS if smaller - "
             + "DELAY_MULTIPLIER : factor applied to the open time each time the breaker re-opens without closing in between - "
@@ -195,7 +198,8 @@ public @interface GraphqlClientConfiguration {
     @AttributeDefinition(
         name = "Circuit breaker: other HTTP 5xx",
         description = "Only used when 'Enable Fault Tolerant Fallback' is enabled. Format FAILURE_THRESHOLD:DELAY_MS:SUCCESS_THRESHOLD - "
-            + "FAILURE_THRESHOLD : consecutive HTTP 5xx responses other than 503 that open the breaker, at most 1000 - "
+            + "FAILURE_THRESHOLD : HTTP 5xx responses other than 503 since the last successful response that open the breaker, "
+            + "at most 1000 - "
             + "DELAY_MS : time the breaker stays open, at most 86400000 (1 day) - "
             + "SUCCESS_THRESHOLD : successful trial requests needed to close the breaker again, at most 10. "
             + "Empty or invalid parts use their default and values above these maximums are capped; "
